@@ -219,9 +219,68 @@ export default async function shorts({ node, params, signal }) {
     const p = new window.shaka.Player();
     await p.attach(video);
     p.configure(SHAKA_CONFIG);
+    // Schwerer Fehler (z. B. YouTube sperrt die Adresse nach ~1 min) → an derselben Stelle neu laden.
+    p.addEventListener('error', (ev) => {
+      if (ev.detail?.severity === 2) recover();
+    });
     shakaPlayer = p;
     return p;
   }
+
+  // ---- Selbstheilung: Shorts sollen nie hängen bleiben ------------------------------
+  let recoveries = 0; // pro Short begrenzt, damit es keine Endlosschleife gibt
+  let recovering = false;
+  async function recover() {
+    const idx = active;
+    const id = ids[idx];
+    if (!id || recovering || recoveries >= 3) return;
+    recovering = true;
+    recoveries++;
+    const at = video.currentTime || 0;
+    const token = ++loadToken;
+    try {
+      // Frische Adressen holen – der Server nimmt dabei einen anderen Abruf-Client.
+      const s = await api(`/api/streams/${id}?fresh=1`, { signal });
+      streamCache.set(id, Promise.resolve(s));
+      if (token !== loadToken) return;
+      const p = await ensureShaka().catch(() => null);
+      if (p && (s.dash || s.hls)) {
+        await p.load(s.dash || s.hls, at, s.dash ? 'application/dash+xml' : 'application/x-mpegurl');
+      } else {
+        const prog = [...(s.progressive || [])].sort((a, b) => parseInt(b.label) - parseInt(a.label));
+        if (!prog[0]) return;
+        if (shakaPlayer) await shakaPlayer.unload().catch(() => {});
+        video.src = prog[0].url;
+        video.addEventListener('loadedmetadata', () => (video.currentTime = at), { once: true });
+      }
+      if (token === loadToken) playNow();
+    } catch {
+      /* nächster Versuch beim nächsten Hänger */
+    } finally {
+      recovering = false;
+    }
+  }
+
+  // Lädt das Short zu lange nach, erst neu anstoßen, dann neu laden.
+  let stallTimer = null;
+  const clearStall = () => clearTimeout(stallTimer);
+  video.addEventListener('waiting', () => {
+    clearStall();
+    if (!video.currentTime) return; // Startphase übernimmt activate()
+    stallTimer = setTimeout(() => {
+      if (video.paused || video.readyState >= 3) return;
+      shakaPlayer?.retryStreaming?.();
+      stallTimer = setTimeout(() => {
+        if (!video.paused && video.readyState < 3) recover();
+      }, 6000);
+    }, 6000);
+  });
+  video.addEventListener('playing', clearStall);
+  video.addEventListener('pause', clearStall);
+  // Fehler bei direkter MP4-Wiedergabe (ohne Shaka; Shaka meldet seine Fehler selbst).
+  video.addEventListener('error', () => {
+    if (video.error && video.currentSrc && !video.currentSrc.startsWith('blob:')) recover();
+  });
 
   // Lädt Manifest und erste Segmente eines kommenden Shorts, während der aktuelle läuft.
   function preloadShort(id) {
@@ -257,6 +316,8 @@ export default async function shorts({ node, params, signal }) {
     slide.querySelector('.short-video-slot').appendChild(video);
     history.replaceState(history.state, '', `/shorts/${id}`);
     const token = ++loadToken;
+    recoveries = 0;
+    clearStall();
     video.pause();
     try {
       const s = await getStreams(id);

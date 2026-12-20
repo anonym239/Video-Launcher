@@ -722,7 +722,28 @@ export class Player {
       emit('player:pause', this.meta);
       reportPlaying(false);
     });
-    v.addEventListener('waiting', () => r.classList.add('buffering'));
+    // Wächter: Lädt das Video zu lange (z. B. weil YouTube die Verbindung sperrt), erst
+    // neu anstoßen, dann mit frischen Adressen an derselben Stelle neu laden.
+    let stallTimer = null;
+    const clearStall = () => clearTimeout(stallTimer);
+    v.addEventListener('waiting', () => {
+      r.classList.add('buffering');
+      clearStall();
+      if (!this.meta || this.streams?.live) return;
+      stallTimer = setTimeout(() => {
+        if (v.paused || v.readyState >= 3 || !this.meta) return;
+        this.shaka?.retryStreaming?.();
+        stallTimer = setTimeout(() => {
+          if (v.paused || v.readyState >= 3 || !this.meta) return;
+          const t = v.currentTime;
+          const meta = this.meta;
+          api(`/api/streams/${meta.id}?fresh=1`).catch(() => {}).finally(() => this.meta === meta && this.load(meta, { startAt: t }));
+        }, 8000);
+      }, 8000);
+    });
+    v.addEventListener('playing', clearStall);
+    v.addEventListener('pause', clearStall);
+    v.addEventListener('emptied', clearStall);
     v.addEventListener('canplay', () => r.classList.remove('buffering'));
     v.addEventListener('loadedmetadata', () => {
       this.#renderSegments();

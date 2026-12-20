@@ -35,6 +35,29 @@ if [ $ok = 1 ]; then
   if [ -n "$VID" ]; then
     echo "--- Streams für $VID ---"
     curl -s -m 90 "http://127.0.0.1:8723/api/streams/$VID" | head -c 1500; echo
+    # Diagnose "Video bricht nach 1 Minute ab": Ein Stück weit hinter der ersten Minute über
+    # den Proxy abrufen. 403 = YouTube sperrt diesen Client; danach muss ?fresh=1 einen
+    # anderen Client liefern, der auch dort 206 bekommt. Ergebnis als Hinweis in der Actions-Übersicht.
+    deep() {
+      local s client url code0 code1
+      s=$(curl -s -m 90 "http://127.0.0.1:8723/api/streams/$VID$1")
+      client=$(echo "$s" | grep -o '"client":"[^"]*"' | head -1 | cut -d'"' -f4)
+      url=$(curl -s -m 60 "http://127.0.0.1:8723/api/manifest/$VID.mpd" | grep -o '<BaseURL>[^<]*' | grep 'mime%3Dvideo\|mime=video' | head -1 | sed 's/<BaseURL>//; s/&amp;/\&/g')
+      [ -z "$url" ] && url=$(echo "$s" | grep -o '"url":"/vp?u=[^"]*"' | head -1 | cut -d'"' -f4)
+      # Tief = bei 80 % der Datei (clen = Dateigröße steht in der YouTube-URL).
+      local clen off
+      clen=$(echo "$url" | grep -o 'clen%3D[0-9]*' | head -1 | grep -o '[0-9]*$')
+      off=$(( ${clen:-20000000} * 8 / 10 ))
+      code0=$(curl -s -o /dev/null -m 30 -w '%{http_code}' -r 0-9999 "http://127.0.0.1:8723$url")
+      code1=$(curl -s -o /dev/null -m 30 -w '%{http_code}' -r "$off-$((off + 9999))" "http://127.0.0.1:8723$url")
+      echo "client=${client:-?} anfang=$code0 tief=$code1 (bei Byte $off von ${clen:-?})"
+    }
+    R1=$(deep "")
+    echo "::warning::Stream-Diagnose 1: $R1"
+    if echo "$R1" | grep -q "tief=403"; then
+      R2=$(deep "?fresh=1")
+      echo "::warning::Stream-Diagnose 2 (nach Client-Wechsel): $R2"
+    fi
   fi
 else
   echo "::error::Server antwortet nicht"

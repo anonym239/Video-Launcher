@@ -261,6 +261,21 @@ public class MainActivity extends Activity {
         if (web.getUrl() == null) web.loadUrl(NodeBridge.BASE_URL + pendingPath);
         web.setVisibility(View.VISIBLE);
         splash.setVisibility(View.GONE);
+        // Google-Anmeldung frisch halten (einmal am Tag, unsichtbar).
+        try {
+            LoginActivity.refreshInBackground(this);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static final int REQ_LOGIN = 42;
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_LOGIN && resultCode == RESULT_OK) {
+            web.evaluateJavascript("window.vlOnLogin && window.vlOnLogin()", null);
+        }
     }
 
     @Override
@@ -377,6 +392,18 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openExternal(String url) {
             ui.post(() -> MainActivity.this.openExternal(Uri.parse(url)));
+        }
+
+        /** Öffnet die Google-Anmeldung in der App. */
+        @JavascriptInterface
+        public void startGoogleLogin() {
+            ui.post(() -> startActivityForResult(new Intent(MainActivity.this, LoginActivity.class), REQ_LOGIN));
+        }
+
+        /** Beim Abmelden die gespeicherte Google-Sitzung der WebView löschen. */
+        @JavascriptInterface
+        public void clearLogin() {
+            ui.post(() -> LoginActivity.clearLogin(MainActivity.this));
         }
     }
 }

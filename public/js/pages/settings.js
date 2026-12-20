@@ -126,6 +126,7 @@ function renderAccount(box) {
         body: html`<p>Die Anmeldedaten werden von diesem Handy gelöscht. Lokale Abos und Playlists bleiben erhalten.</p>`,
         actions: [{ label: 'Abbrechen' }, { label: 'Abmelden', primary: true, run: async () => {
           setAuth(await api('/api/auth/logout', { method: 'POST' }));
+          window.VLAndroid?.clearLogin?.();
           renderAccount(box);
           toast('Abgemeldet');
         } }]

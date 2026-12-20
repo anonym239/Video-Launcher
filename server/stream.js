@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { Constants } from 'youtubei.js';
-import { getYT } from './yt.js';
+import { getYT, getAnonYT } from './yt.js';
 import { store } from './store.js';
 import { thumb, txt } from './normalize.js';
 
@@ -67,24 +67,52 @@ function playable(info) {
   return !!(sd && (sd.adaptive_formats?.length || sd.formats?.length || sd.hls_manifest_url || sd.dash_manifest_url));
 }
 
+// ---- Gesperrte Abruf-Clients ------------------------------------------------------
+// YouTube liefert manchen Clients (fehlendes PO-Token o. Ä.) nur die erste Minute eines
+// Videos, danach kommt 403. Der Proxy merkt sich solche Clients; beim Neuladen nimmt die
+// App dann automatisch den nächsten Client und spielt an derselben Stelle weiter.
+const BLOCK_MS = 6 * 60 * 60 * 1000;
+const blockedClients = new Map(); // c-Parameter der Video-URL (z. B. "IOS", "TVHTML5") -> gesperrt bis
+const clientParam = (client) => String(Constants.CLIENTS[client]?.NAME || client).toUpperCase();
+
+export function markClientBlocked(c, now = Date.now()) {
+  if (!c) return;
+  if (!blockedClients.has(c.toUpperCase())) console.warn(`[stream] YouTube sperrt Client ${c} (403) – nehme den nächsten`);
+  blockedClients.set(c.toUpperCase(), now + BLOCK_MS);
+}
+export function isClientBlocked(client, now = Date.now()) {
+  return (blockedClients.get(clientParam(client)) || 0) > now;
+}
+export function clientOrder(clients, now = Date.now()) {
+  const ok = clients.filter((c) => !isClientBlocked(c, now));
+  // Sind alle gesperrt, lieber alle erneut versuchen als gar nichts abzuspielen.
+  return ok.length ? ok : clients;
+}
+
 async function viaYoutubei(id) {
-  const yt = await getYT();
-  const clients = store.settings.clients?.length ? store.settings.clients : ['ANDROID_VR', 'TV', 'IOS', 'WEB'];
+  const clients = clientOrder(store.settings.clients?.length ? store.settings.clients : ['ANDROID_VR', 'TV', 'IOS', 'WEB']);
+  // Erst ohne Anmeldung (bei Cookie-Login lehnt YouTube manche Clients ab), dann angemeldet
+  // (z. B. für altersbeschränkte Videos).
+  const sessions = [await getAnonYT()];
+  const main = await getYT();
+  if (!sessions.includes(main)) sessions.push(main);
   let lastReason = '';
-  for (const client of clients) {
-    try {
-      const info = await yt.getBasicInfo(id, { client });
-      if (!playable(info)) {
-        lastReason = info?.playability_status?.reason || info?.playability_status?.status || 'nicht abspielbar';
-        if (info?.playability_status?.status === 'LOGIN_REQUIRED' && /privat|private/i.test(lastReason)) break;
-        continue;
+  for (const yt of sessions) {
+    for (const client of clients) {
+      try {
+        const info = await yt.getBasicInfo(id, { client });
+        if (!playable(info)) {
+          lastReason = info?.playability_status?.reason || info?.playability_status?.status || 'nicht abspielbar';
+          if (info?.playability_status?.status === 'LOGIN_REQUIRED' && /privat|private/i.test(lastReason)) break;
+          continue;
+        }
+        // Testweise eine URL entschlüsseln – schlägt das fehl, nächsten Client probieren.
+        const f = info.streaming_data.adaptive_formats?.[0] || info.streaming_data.formats?.[0];
+        if (f) await f.decipher(yt.session.player);
+        return { info, client, source: 'youtubei', yt };
+      } catch (e) {
+        lastReason = e?.message || String(e);
       }
-      // Testweise eine URL entschlüsseln – schlägt das fehl, nächsten Client probieren.
-      const f = info.streaming_data.adaptive_formats?.[0] || info.streaming_data.formats?.[0];
-      if (f) await f.decipher(yt.session.player);
-      return { info, client, source: 'youtubei' };
-    } catch (e) {
-      lastReason = e?.message || String(e);
     }
   }
   const err = new Error(lastReason || 'Video nicht verfügbar');
@@ -115,7 +143,8 @@ function viaYtdlp(id) {
 
 export async function resolveVideo(id, { fresh = false } = {}) {
   const hit = cache.get(id);
-  if (!fresh && hit && Date.now() - hit.at < CACHE_MS) return hit;
+  // Treffer mit einem inzwischen gesperrten Client nicht mehr verwenden.
+  if (!fresh && hit && Date.now() - hit.at < CACHE_MS && !(hit.source === 'youtubei' && isClientBlocked(hit.client))) return hit;
   let res;
   try {
     res = await viaYoutubei(id);
@@ -140,7 +169,7 @@ function qualityLabel(f) {
 export async function streamsFor(id) {
   const r = await resolveVideo(id);
   if (r.source === 'yt-dlp') return streamsFromYtdlp(id, r);
-  const yt = await getYT();
+  const yt = r.yt || (await getYT());
   const { info } = r;
   const sd = info.streaming_data;
   const basic = info.basic_info || {};
@@ -331,6 +360,13 @@ export async function proxy(req, res, query) {
     clearTimeout(timer);
   }
 
+  // 403 für ein noch nicht abgelaufenes Video → YouTube sperrt diesen Client (meist nach ~1 min).
+  if (upstream.status === 403) {
+    const u = new URL(url);
+    const expire = Number(u.searchParams.get('expire')) || 0;
+    if (u.pathname === '/videoplayback' && (!expire || expire * 1000 > Date.now() + 60000)) markClientBlocked(u.searchParams.get('c'));
+  }
+
   const type = upstream.headers.get('content-type') || '';
   if (/mpegurl/i.test(type) || /\.m3u8(\?|$)|\/hls_(playlist|variant)\//.test(new URL(url).pathname)) {
     const text = await upstream.text();
@@ -419,7 +455,7 @@ export async function download(req, res, id, query) {
   const { muxMp4, fetchChunks } = await import('./mux.js');
   const r = await resolveVideo(id);
   if (r.source !== 'youtubei') throw Object.assign(new Error('Für dieses Video ist nur der einfache Download verfügbar.'), { status: 400 });
-  const yt = await getYT();
+  const yt = r.yt || (await getYT());
   const formats = r.info.streaming_data?.adaptive_formats || [];
   const find = (itag) => formats.find((f) => String(f.itag) === String(itag));
   const vf = query.get('v') ? find(query.get('v')) : null;

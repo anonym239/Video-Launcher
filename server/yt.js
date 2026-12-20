@@ -248,7 +248,22 @@ export function getYT() {
 // Nach Änderungen an Sprache/Region/Login die Sitzung neu aufbauen.
 export function resetYT() {
   current = null;
+  anon = null;
   return getYT();
+}
+
+// Sitzung ohne Anmeldung für den Videoabruf: Mit Cookies lehnt YouTube manche Abruf-Clients
+// (Android/iOS/TV) ab. Videos selbst brauchen keine Anmeldung.
+let anon = null;
+export function getAnonYT() {
+  if (authState.method !== 'cookie') return getYT();
+  if (!anon) {
+    anon = Innertube.create(baseOptions()).catch((e) => {
+      anon = null;
+      throw e;
+    });
+  }
+  return anon;
 }
 
 export const isSignedIn = () => authState.status === 'signed_in';
@@ -322,12 +337,23 @@ export function cancelOAuth() {
 }
 
 // ---- Anmeldung mit Browser-Cookies (Alternative für Fortgeschrittene) -----
-export async function cookieLogin(cookie) {
+// Wird auch von der In-App-Anmeldung (Android) genutzt. refresh = täglicher Abgleich der
+// von Google erneuerten Cookies: nur wenn noch per Cookie angemeldet, Konto bleibt erhalten.
+export async function cookieLogin(cookie, { refresh = false } = {}) {
   cookie = String(cookie || '').trim().replace(/^cookie:\s*/i, '');
   if (!/(SAPISID|__Secure-3PAPISID)=/.test(cookie)) {
     throw Object.assign(new Error('Die Cookies enthalten kein SAPISID / __Secure-3PAPISID. Bitte den kompletten Cookie-Header von youtube.com einfügen.'), { status: 400 });
   }
-  auth.data = { method: 'cookie', cookie };
+  const prev = auth.data || {};
+  if (refresh) {
+    // Nach dem Abmelden nie automatisch wieder anmelden.
+    if (prev.method !== 'cookie') return authState;
+    if (prev.cookie === cookie) return authState;
+    auth.data = { ...prev, cookie };
+  } else {
+    auth.data = { method: 'cookie', cookie };
+    authState.account = null;
+  }
   auth.flush();
   await resetYT();
   return authState;

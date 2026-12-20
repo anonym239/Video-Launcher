@@ -391,6 +391,7 @@ export function themeMenu(anchor) {
 async function logout() {
   try {
     setAuth(await api('/api/auth/logout', { method: 'POST' }));
+    window.VLAndroid?.clearLogin?.();
     toast('Abgemeldet');
   } catch (e) {
     toast(e.message);
@@ -414,6 +415,10 @@ export function loginDialog() {
       <div class="login-wait"><div class="spinner"></div><span>Warte auf Bestätigung…</span></div>
     </div>
     <div class="login-step login-error" hidden><p class="error-text"></p><button class="btn btn-outline login-retry">Erneut versuchen</button></div>
+    <details class="login-device" hidden>
+      <summary>Alternative: Mit Code auf google.com/device anmelden</summary>
+      <button class="btn btn-outline device-start">Code anzeigen</button>
+    </details>
     <details class="login-cookie">
       <summary>Alternative: Mit Browser-Cookies anmelden</summary>
       <p class="muted small">Melde dich in einem Browser auf youtube.com an, kopiere den kompletten <code>Cookie</code>-Header einer Anfrage (Entwicklertools → Netzwerk) und füge ihn hier ein. Die Cookies bleiben nur auf deinem Handy.</p>
@@ -467,10 +472,26 @@ export function loginDialog() {
       btn.classList.remove('loading');
     }
   };
-  body.querySelector('.btn-google').onclick = start;
+  // In der Android-App: echte Google-Anmeldeseite direkt in der App (der Code-Login wird von
+  // Google oft mit „Zugriff verweigert“ abgelehnt). Der Code-Login bleibt als Alternative.
+  const inApp = typeof window.VLAndroid?.startGoogleLogin === 'function';
+  if (inApp) {
+    body.querySelector('.btn-google').onclick = () => window.VLAndroid.startGoogleLogin();
+    body.querySelector('.login-device').hidden = false;
+    body.querySelector('.device-start').onclick = start;
+    window.vlOnLogin = async () => {
+      closeOverlay();
+      const a = await refreshAuth();
+      toast('Angemeldet' + (a.account?.name ? ` als ${a.account.name}` : ''));
+      if (!a.account?.photo) waitForAccount();
+    };
+  } else {
+    body.querySelector('.btn-google').onclick = start;
+  }
   body.querySelector('.login-retry').onclick = () => {
     showStep('login-start');
-    start();
+    if (inApp) window.VLAndroid.startGoogleLogin();
+    else start();
   };
   body.querySelector('.login-copy').onclick = () => {
     navigator.clipboard?.writeText(body.querySelector('.login-code-text').textContent).then(() => toast('Code kopiert'));

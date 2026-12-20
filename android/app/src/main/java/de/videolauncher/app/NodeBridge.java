@@ -165,6 +165,27 @@ public final class NodeBridge {
         }
     }
 
+    /** Schickt JSON an den eigenen Server (mit Sicherheits-Header). Liefert HTTP-Status und Antwort. */
+    public static String[] postJson(String path, String json) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(BASE_URL + path).openConnection();
+        try {
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(60000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("content-type", "application/json");
+            c.setRequestProperty("x-vl", "1");
+            try (java.io.OutputStream out = c.getOutputStream()) {
+                out.write(json.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+            return new String[]{String.valueOf(code), in == null ? "" : readStream(in)};
+        } finally {
+            c.disconnect();
+        }
+    }
+
     private static String readAsset(AssetManager am, String name) throws IOException {
         try (InputStream in = am.open(name)) {
             return readStream(in);

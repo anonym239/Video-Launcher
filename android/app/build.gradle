@@ -81,3 +81,8 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // Für die Google-Anmeldung in der App (X-Requested-With-Header abschalten).
+    implementation 'androidx.webkit:webkit:1.11.0'
+}

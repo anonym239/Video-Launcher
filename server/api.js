@@ -717,7 +717,7 @@ export const routes = {
     return publicAuth();
   },
   'POST /api/auth/cookie': async (q, p, body) => {
-    await cookieLogin(body.cookie);
+    await cookieLogin(body.cookie, { refresh: body.refresh === true });
     return publicAuth();
   },
   'POST /api/auth/logout': async () => {
