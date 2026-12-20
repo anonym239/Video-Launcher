@@ -10,16 +10,22 @@ installEvaluator();
 
 let current = null; // Promise<Innertube>
 let pending = null; // laufender Geräte-Login
+let retryAt = 0; // Anmeldung vorübergehend gescheitert (z. B. kein Netz) → später erneut
 const listeners = new Set();
 
+const saved = auth.data || {};
+const hasLogin = (cfg) => (cfg.method === 'oauth' && !!cfg.tokens) || (cfg.method === 'cookie' && !!cfg.cookie);
+
+// Gespeicherte Anmeldung sofort übernehmen: Die App zeigt Konto und Profilbild direkt
+// beim Start, auch bevor (oder ohne dass) Google erreichbar ist.
 export const authState = {
-  status: 'signed_out', // signed_out | pending | signed_in | error
-  method: null, // oauth | cookie
+  status: hasLogin(saved) ? 'signed_in' : 'signed_out', // signed_out | pending | signed_in | error
+  method: hasLogin(saved) ? saved.method : null, // oauth | cookie
   code: null,
   url: null,
   expires: 0,
   error: null,
-  account: null
+  account: hasLogin(saved) ? saved.account || null : null
 };
 
 function notify() {
@@ -44,11 +50,36 @@ function baseOptions() {
   };
 }
 
-function persistTokens(inst) {
+// Speichert die Tokens samt Client-ID. Das Refresh-Token läuft nicht ab, solange die App
+// ab und zu genutzt wird – so bleibt man auch nach Jahren angemeldet.
+function persistTokens(inst, { keepAccount = true } = {}) {
   const o = inst.session.oauth;
-  if (!o?.oauth2_tokens) return;
-  auth.data = { method: 'oauth', tokens: { ...o.oauth2_tokens, client: o.oauth2_tokens.client || o.client_id } };
+  if (!o?.oauth2_tokens?.refresh_token) return;
+  const prev = auth.data || {};
+  auth.data = {
+    method: 'oauth',
+    tokens: { ...o.oauth2_tokens, client: o.oauth2_tokens.client || o.client_id || prev.tokens?.client },
+    ...(keepAccount && prev.account ? { account: prev.account } : {})
+  };
   auth.flush();
+}
+
+// Nur wenn Google die Anmeldung wirklich ablehnt (Token widerrufen/ungültig), abmelden.
+// Netzwerkfehler, Zeitüberschreitungen oder Störungen bei Google dürfen das nie auslösen.
+export function isAuthRejected(e) {
+  const msg = String(e?.message || '');
+  const info = e?.info || {};
+  if (/invalid_grant|invalid_client|unauthorized_client/.test(JSON.stringify(info))) return true;
+  return /Invalid tokens provided|Failed to refresh access token: (400|401)\b/.test(msg);
+}
+
+function dropLogin(reason) {
+  console.warn('[auth] Anmeldung von Google abgelehnt, abgemeldet:', reason);
+  auth.data = {};
+  auth.flush();
+  authState.status = 'signed_out';
+  authState.method = null;
+  authState.account = null;
 }
 
 async function create() {
@@ -56,6 +87,7 @@ async function create() {
   const opts = baseOptions();
   if (cfg.method === 'cookie' && cfg.cookie) opts.cookie = cfg.cookie;
   const inst = await Innertube.create(opts);
+  retryAt = 0;
 
   if (cfg.method === 'oauth' && cfg.tokens) {
     inst.session.on('update-credentials', () => persistTokens(inst));
@@ -65,11 +97,17 @@ async function create() {
       authState.status = 'signed_in';
       authState.method = 'oauth';
     } catch (e) {
-      console.warn('[auth] Token ungültig, abgemeldet:', e.message);
-      auth.data = {};
-      auth.flush();
-      authState.status = 'signed_out';
-      authState.method = null;
+      if (isAuthRejected(e)) {
+        dropLogin(e.message);
+      } else {
+        // Vorübergehender Fehler: Tokens behalten, angemeldet bleiben, gleich erneut versuchen.
+        console.warn('[auth] Anmeldung gerade nicht möglich, neuer Versuch in 20 s:', e.message);
+        authState.status = 'signed_in';
+        authState.method = 'oauth';
+        retryAt = Date.now() + 20000;
+        notify();
+        return inst;
+      }
     }
   } else if (cfg.method === 'cookie' && cfg.cookie) {
     authState.status = 'signed_in';
@@ -78,10 +116,22 @@ async function create() {
     authState.status = 'signed_out';
     authState.method = null;
   }
-  if (authState.status === 'signed_in') loadAccount(inst);
-  else authState.account = null;
+  if (authState.status === 'signed_in') {
+    authState.account = cfg.account || null;
+    loadAccount(inst);
+  } else authState.account = null;
   notify();
   return inst;
+}
+
+// Wird bei API-Fehlern aufgerufen: Hat Google die Anmeldung im laufenden Betrieb
+// widerrufen, sauber abmelden statt bei jeder Anfrage erneut zu scheitern.
+export function handleAuthError(e) {
+  if (authState.status !== 'signed_in' || authState.method !== 'oauth' || !isAuthRejected(e)) return false;
+  dropLogin(e.message);
+  notify();
+  resetYT();
+  return true;
 }
 
 // Sucht im rohen InnerTube-JSON nach Kontodaten (Name, Bild, Handle, Kanal).
@@ -118,7 +168,18 @@ export function extractAccount(root) {
   return { name: acc.name, handle: acc.handle, photo, channelId: channelId || '' };
 }
 
-async function loadAccount(inst) {
+// Bestes Profilbild aus einer youtubei.js-Thumbnail-Liste.
+function bestPhoto(list) {
+  const arr = Array.isArray(list) ? [...list] : [];
+  arr.sort((a, b) => (b.width || 0) - (a.width || 0));
+  let url = arr[0]?.url || '';
+  if (url.startsWith('//')) url = 'https:' + url;
+  return url;
+}
+
+let accountRetry = null;
+async function loadAccount(inst, attempt = 0) {
+  clearTimeout(accountRetry);
   const sources = [
     () => inst.actions.execute('/account/account_menu', { client: 'WEB', parse: false }),
     () => inst.actions.execute('/account/accounts_list', { client: 'TV', parse: false }),
@@ -141,12 +202,40 @@ async function loadAccount(inst) {
       account.channelId = extractAccount(res?.data)?.channelId || '';
     } catch {}
   }
-  authState.account = account || authState.account || { name: 'Google-Konto', handle: '', photo: '', channelId: '' };
+  // Kein Profilbild in der Kontoantwort (kommt bei der TV-Anmeldung vor)? Dann das Bild des eigenen Kanals nehmen.
+  if (account && !account.photo && account.channelId) {
+    try {
+      const ch = await inst.getChannel(account.channelId);
+      account.photo = bestPhoto(ch.metadata?.avatar) || bestPhoto(ch.header?.author?.thumbnails) || bestPhoto(ch.header?.content?.image?.avatar?.image) || '';
+    } catch {}
+  }
+  if (current && (await current.catch(() => null)) !== inst) return; // inzwischen neu angemeldet
+  if (authState.status !== 'signed_in') return;
+  if (account) {
+    authState.account = account;
+    // Für den nächsten App-Start merken → Profilbild ist sofort da.
+    if (hasLogin(auth.data || {})) {
+      auth.data = { ...auth.data, account };
+      auth.flush();
+    }
+  } else if (!authState.account) {
+    authState.account = { name: 'Google-Konto', handle: '', photo: '', channelId: '' };
+  }
   notify();
+  // Unvollständig (z. B. kurz kein Netz)? Später noch einmal versuchen.
+  if ((!account || !account.photo) && attempt < 4) {
+    accountRetry = setTimeout(() => loadAccount(inst, attempt + 1), 30000 * (attempt + 1));
+    accountRetry.unref?.();
+  }
 }
 
 
 export function getYT() {
+  // Anmeldung war vorübergehend nicht möglich → Sitzung jetzt neu aufbauen.
+  if (current && retryAt && Date.now() > retryAt) {
+    retryAt = 0;
+    current = null;
+  }
   if (!current) {
     current = create().catch((e) => {
       current = null;
@@ -186,9 +275,11 @@ export async function startOAuth() {
     inst.session.on('auth', () => {
       if (pending !== token) return;
       pending = null;
-      persistTokens(inst);
+      persistTokens(inst, { keepAccount: false });
       authState.code = null;
       authState.url = null;
+      authState.account = null; // Konto des neuen Logins wird gleich geladen
+      retryAt = 0;
       current = Promise.resolve(inst);
       authState.status = 'signed_in';
       authState.method = 'oauth';
@@ -252,6 +343,7 @@ export async function signOut() {
       /* Widerruf ist optional */
     }
   }
+  clearTimeout(accountRetry);
   auth.data = {};
   auth.flush();
   authState.account = null;

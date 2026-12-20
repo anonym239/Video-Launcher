@@ -40,3 +40,16 @@ test('Kontodaten aus der TV-Kontoliste (accountItem, ausgewähltes Konto)', () =
 test('Keine Kontodaten → null', () => {
   assert.equal(extractAccount({ contents: [] }), null);
 });
+
+test('Nur echte Ablehnungen durch Google melden ab, Netzwerkfehler nicht', async () => {
+  const { isAuthRejected } = await import('../server/yt.js');
+  assert.equal(isAuthRejected(new Error('Failed to refresh access token: 400')), true);
+  assert.equal(isAuthRejected(new Error('Failed to refresh access token: 401')), true);
+  assert.equal(isAuthRejected(Object.assign(new Error('Authorization server returned an error'), { info: { error: 'invalid_grant' } })), true);
+  assert.equal(isAuthRejected(new Error('Invalid tokens provided.')), true);
+  // Kein Netz, Zeitüberschreitung, Störung bei Google → angemeldet bleiben.
+  assert.equal(isAuthRejected(new TypeError('fetch failed')), false);
+  assert.equal(isAuthRejected(new Error('Failed to refresh access token: 500')), false);
+  assert.equal(isAuthRejected(new Error('Failed to refresh access token: 503')), false);
+  assert.equal(isAuthRejected(Object.assign(new Error('getaddrinfo ENOTFOUND oauth2.googleapis.com'), { code: 'ENOTFOUND' })), false);
+});

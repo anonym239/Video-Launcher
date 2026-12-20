@@ -1031,6 +1031,9 @@ select option { background: var(--bg-menu); color: var(--text); }
   scrollbar-width: none; outline: 0; overscroll-behavior: contain;
 }
 .shorts-scroller::-webkit-scrollbar { display: none; }
+/* Wischen übernimmt shorts.js selbst (schneller als das Einrasten des Browsers). */
+.shorts-scroller { touch-action: pan-x pinch-zoom; }
+.shorts-scroller.dragging { scroll-snap-type: none; }
 .short-slide {
   height: calc(100dvh - var(--masthead-h)); scroll-snap-align: start; scroll-snap-stop: always;
   display: flex; align-items: center; justify-content: center; gap: 16px; padding: 16px 0;

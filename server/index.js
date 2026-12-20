@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { routes, httpError, warmHome } from './api.js';
+import { routes, httpError, warmHome, warmShorts } from './api.js';
 import { proxy, download } from './stream.js';
-import { getYT } from './yt.js';
+import { getYT, handleAuthError } from './yt.js';
 import { store } from './store.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -152,6 +152,8 @@ async function handle(req, res) {
       }
       return sendJson(res, 200, out ?? {});
     } catch (e) {
+      // Google hat die Anmeldung widerrufen → abmelden, statt dauerhaft Fehler zu liefern.
+      if (handleAuthError(e)) return sendJson(res, 401, { error: 'Die Anmeldung ist abgelaufen. Bitte erneut anmelden.' });
       const status = e.status || 500;
       if (status >= 500) console.error(`[api] ${req.method} ${pathname}:`, e?.stack || e);
       return sendJson(res, status, { error: e.message || 'Unbekannter Fehler' });
@@ -210,8 +212,12 @@ if (isMain) {
     if (LAN) for (const ip of lanAddresses()) console.log(`    Im WLAN:           http://${ip}:${PORT}`);
     console.log('    Beenden mit Strg+C\n');
     // Sitzung schon vorab aufbauen, damit die erste Seite schneller lädt.
+    // Danach schon 10 Shorts vorbereiten, damit der Shorts-Tab sofort losspielt.
     getYT()
-      .then(() => warmHome())
+      .then(() => {
+        warmHome();
+        setTimeout(() => warmShorts(), 1500);
+      })
       .catch((e) => console.warn('[yt] Sitzung konnte nicht erstellt werden:', e.message));
   });
   // Beenden darf nie an einem Fehler beim letzten Speichern hängen bleiben.

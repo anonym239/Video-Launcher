@@ -6,6 +6,23 @@ import { state, setPosition, emit } from './state.js';
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 let shakaReady = false;
 
+// Hängt nach dem Spulen eine Anfrage, nach wenigen Sekunden neu versuchen statt 20 s zu warten.
+const RETRY = { maxAttempts: 6, baseDelay: 250, backoffFactor: 1.5, fuzzFactor: 0.3, timeout: 15000, stallTimeout: 4000, connectionTimeout: 6000 };
+export const PLAYER_CONFIG = {
+  streaming: {
+    bufferingGoal: 30,
+    rebufferingGoal: 0.5,
+    bufferBehind: 20,
+    retryParameters: RETRY
+  },
+  manifest: { dash: { ignoreMinBufferTime: true }, retryParameters: RETRY },
+  // Nur so hoch auflösen, wie der Player groß ist – spart Daten und startet nach dem Spulen schneller.
+  abr: { enabled: true, defaultBandwidthEstimate: 3_000_000, restrictToElementSize: true },
+  // Spuren bevorzugen, die das Handy per Hardware dekodiert (H.264/VP9 statt AV1 in Software).
+  preferredDecodingAttributes: ['smooth', 'powerEfficient'],
+  preferredVariantRole: 'main'
+};
+
 function ensureShaka() {
   if (!window.shaka) return false;
   if (!shakaReady) {
@@ -150,18 +167,8 @@ export class Player {
         const p = new window.shaka.Player();
         try {
           await p.attach(this.video);
-          p.configure({
-            streaming: {
-              bufferingGoal: 30,
-              rebufferingGoal: 0.6,
-              bufferBehind: 20,
-              retryParameters: { maxAttempts: 4, baseDelay: 500, backoffFactor: 2, timeout: 20000 }
-            },
-            manifest: { dash: { ignoreMinBufferTime: true } },
-            abr: { enabled: true, defaultBandwidthEstimate: 3_000_000 },
-            preferredAudioLanguage: state.settings.lang || 'de',
-            preferredVariantRole: 'main'
-          });
+          p.configure(PLAYER_CONFIG);
+          p.configure({ preferredAudioLanguage: state.settings.lang || 'de' });
           p.addEventListener('error', (ev) => this.#onShakaError(ev.detail));
           p.addEventListener('adaptation', () => this.#refreshQualityLabel());
           await p.load(src.url, streams.live ? null : startAt || 0, src.mime);

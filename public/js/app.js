@@ -1,6 +1,6 @@
 // Einstiegspunkt: baut die App-Hülle (Kopfleiste, Navigation, Miniplayer) und startet das Routing.
 import { route, startRouter, go, clearKeepAlive, render } from './router.js';
-import { state, on, loadStatus, setAuth, signedIn, saveSettings } from './state.js';
+import { state, on, loadStatus, setAuth, signedIn, saveSettings, refreshAuth } from './state.js';
 import { api, html, raw, el, esc, debounce, $, prefetch } from './util.js';
 import { icon } from './icons.js';
 import { openMenu, openDialog, closeOverlay, toast, avatar, isMobile } from './components.js';
@@ -82,6 +82,29 @@ function renderAccountButton() {
     b.classList.add('sign-in');
     $('#notif-btn').hidden = true;
   }
+}
+
+let accountWait = null;
+function waitForAccount() {
+  clearInterval(accountWait);
+  let tries = 0;
+  accountWait = setInterval(async () => {
+    const a = await refreshAuth();
+    if (++tries >= 15 || a.status !== 'signed_in' || a.account?.photo) clearInterval(accountWait);
+  }, 2000);
+}
+
+// Vorschaubilder der vorgeladenen Shorts schon in den Cache holen.
+const warmedShorts = new Set();
+async function warmShorts() {
+  try {
+    const { ids } = await api('/api/shorts/warm');
+    for (const id of ids || []) {
+      if (warmedShorts.has(id)) continue;
+      warmedShorts.add(id);
+      new Image().src = `https://i.ytimg.com/vi/${id}/oar2.jpg`;
+    }
+  } catch {}
 }
 
 async function refreshNotifCount() {
@@ -418,6 +441,8 @@ export function loginDialog() {
           setAuth(a);
           closeOverlay();
           toast('Angemeldet' + (a.account?.name ? ` als ${a.account.name}` : ''));
+          // Name und Profilbild lädt der Server erst nach der Anmeldung → nachfragen, bis sie da sind.
+          if (!a.account?.photo) waitForAccount();
         } else if (a.status === 'error') {
           clearInterval(authPoll);
           showStep('login-error');
@@ -595,6 +620,15 @@ async function boot() {
   renderAccountButton();
   setInterval(() => signedIn() && refreshNotifCount(), 5 * 60 * 1000);
   startRouter();
+  // Kontodaten (Name, Profilbild) kommen oft erst ein paar Sekunden nach dem Start.
+  if (signedIn() && !state.auth.account?.photo) waitForAccount();
+  // Shorts im Hintergrund vorladen (Server lädt Infos + Streams, hier die Vorschaubilder).
+  setTimeout(warmShorts, 2500);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    warmShorts();
+    refreshAuth();
+  });
   // Erst nach dem ersten Rendern zeigen, sonst schließt die Navigation den Dialog sofort.
   showFirstRunNotice();
 }

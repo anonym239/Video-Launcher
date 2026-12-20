@@ -334,16 +334,16 @@ export const routes = {
   'GET /api/shorts': async (q) => {
     const hint = q.get('seed');
     let key = q.get('cont');
+    // Shorts-Tab ohne bestimmtes Short: die beim App-Start vorgeladenen Shorts sofort liefern.
+    if (!key && !hint) {
+      const warm = await takeWarmShorts();
+      if (warm) return warm;
+    }
     let feed;
     if (key) {
       feed = loadCont(key, 'shorts');
     } else {
-      feed = new ShortsFeed(getYT, {
-        history: store.history,
-        liked: store.listOf('liked'),
-        signedIn: isSignedIn(),
-        subsShorts: async () => (await localSubscriptionFeed(store.subscriptions, { shorts: true })).items.map((v) => v.id)
-      });
+      feed = newShortsFeed();
       key = saveCont(feed, 'shorts');
     }
     let ids = await feed.next(hint);
@@ -351,6 +351,12 @@ export const routes = {
     if (!q.get('cont') && hint) ids = [hint, ...ids.filter((i) => i !== hint)];
     prefetchShorts(ids.slice(0, 3));
     return { ids, cont: key };
+  },
+
+  // Nur ansehen (nicht verbrauchen): Die App lädt damit schon beim Start die Vorschaubilder.
+  'GET /api/shorts/warm': async () => {
+    const w = await warmShorts();
+    return { ids: w?.ids.slice(0, WARM_SHORTS) || [] };
   },
 
   'GET /api/short/:id': async (q, { id }) => {
@@ -851,6 +857,54 @@ function prefetchShorts(ids) {
     shortMeta(id).catch(() => {});
     resolveVideo(id).catch(() => {});
   }
+}
+
+function newShortsFeed() {
+  return new ShortsFeed(getYT, {
+    history: store.history,
+    liked: store.listOf('liked'),
+    signedIn: isSignedIn(),
+    subsShorts: async () => (await localSubscriptionFeed(store.subscriptions, { shorts: true })).items.map((v) => v.id)
+  });
+}
+
+// ---- Shorts schon beim App-Start vorladen ------------------------------------------
+// Feed, Stream-Adressen und Infos der ersten 10 Shorts liegen bereit, bevor der
+// Shorts-Tab geöffnet wird – dann startet das erste Short ohne Wartezeit.
+const WARM_SHORTS = 10;
+const WARM_TTL = 40 * 60 * 1000; // Stream-Cache hält 60 min, etwas Puffer lassen
+let warmShortsPromise = null; // Promise<{ ids, cont, at } | null>
+let warmShortsAt = 0;
+
+export function warmShorts() {
+  // Zu alt (App lange im Hintergrund)? Dann frisch vorladen.
+  if (warmShortsPromise && Date.now() - warmShortsAt < WARM_TTL) return warmShortsPromise;
+  warmShortsAt = Date.now();
+  const promise = (async () => {
+    const feed = newShortsFeed();
+    let ids = await feed.next();
+    // Für 10 Shorts reicht eine Seite nicht immer.
+    for (let i = 0; i < 2 && ids.length < WARM_SHORTS; i++) ids = [...new Set([...ids, ...(await feed.next())])];
+    if (!ids.length) throw new Error('keine Shorts');
+    prefetchShorts(ids.slice(0, WARM_SHORTS));
+    return { ids, cont: saveCont(feed, 'shorts'), at: Date.now() };
+  })().catch((e) => {
+    console.warn('[shorts] Vorladen fehlgeschlagen:', e.message);
+    if (warmShortsPromise === promise) warmShortsPromise = null;
+    return null;
+  });
+  warmShortsPromise = promise;
+  return promise;
+}
+
+async function takeWarmShorts() {
+  if (!warmShortsPromise) return null;
+  const w = await warmShortsPromise;
+  warmShortsPromise = null;
+  // Direkt den nächsten Satz für das nächste Öffnen vorbereiten.
+  setTimeout(() => warmShorts(), 5000);
+  if (!w || Date.now() - w.at > WARM_TTL) return null;
+  return { ids: w.ids, cont: w.cont };
 }
 
 async function loadShortMeta(id) {

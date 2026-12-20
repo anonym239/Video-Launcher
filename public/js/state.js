@@ -41,6 +41,16 @@ export async function loadStatus() {
   } catch {}
 }
 
+// Anmeldestatus neu holen (z. B. weil Name/Profilbild erst nach dem Login nachgeladen werden).
+export async function refreshAuth() {
+  try {
+    const a = await api('/api/auth/status');
+    // Während eines laufenden Logins nicht dazwischenfunken (der Login-Dialog fragt selbst nach).
+    if (a.status === 'signed_in' || a.status === 'signed_out') setAuth(a);
+  } catch {}
+  return state.auth;
+}
+
 export function setAuth(a) {
   const changed = a.status !== state.auth.status || JSON.stringify(a.account) !== JSON.stringify(state.auth.account);
   state.auth = a;

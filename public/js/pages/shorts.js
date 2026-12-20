@@ -5,6 +5,7 @@ import { avatar, subscribeButton, toast, shareDialog, openMenu, saveDialog, down
 import { mini } from '../app.js';
 import { go } from '../router.js';
 import { mountComments } from './comments.js';
+import { PLAYER_CONFIG } from '../player.js';
 
 export default async function shorts({ node, params, signal }) {
   if (mini.active) mini.close();
@@ -16,8 +17,17 @@ export default async function shorts({ node, params, signal }) {
     </div>
   </div>`.toString();
   const scroller = node.querySelector('.shorts-scroller');
-  const video = el('<video class="short-video" playsinline loop preload="auto"></video>');
+  const video = el('<video class="short-video" playsinline loop autoplay preload="auto"></video>');
   video.muted = localStorage.getItem('vl:shortsMuted') === '1';
+  const paintMute = () => scroller.querySelectorAll('.short-mute').forEach((b) => (b.innerHTML = icon(video.muted ? 'volumeOff' : 'volume')));
+  // Sofort abspielen. Blockiert der Browser Autoplay mit Ton, stumm starten (wie YouTube).
+  const playNow = () =>
+    video.play().catch((e) => {
+      if (e?.name !== 'NotAllowedError') return;
+      video.muted = true;
+      paintMute();
+      video.play().catch(() => {});
+    });
   let shakaPlayer = null;
   let ids = [];
   let cont = null;
@@ -108,18 +118,18 @@ export default async function shorts({ node, params, signal }) {
     frame.addEventListener('click', (e) => {
       if (e.target.closest('a, button')) return;
       if (Number(slide.dataset.index) !== active) return;
-      if (video.paused) video.play().catch(() => {});
+      if (video.paused) playNow();
       else video.pause();
     });
     slide.querySelector('.short-search').onclick = () => {
       document.body.classList.add('mobile-search');
       document.getElementById('search-input').focus();
     };
-    slide.querySelector('.short-playpause').onclick = () => (video.paused ? video.play().catch(() => {}) : video.pause());
+    slide.querySelector('.short-playpause').onclick = () => (video.paused ? playNow() : video.pause());
     slide.querySelector('.short-mute').onclick = () => {
       video.muted = !video.muted;
       localStorage.setItem('vl:shortsMuted', video.muted ? '1' : '0');
-      scroller.querySelectorAll('.short-mute').forEach((b) => (b.innerHTML = icon(video.muted ? 'volumeOff' : 'volume')));
+      paintMute();
     };
     const likeBtn = slide.querySelector('.like');
     const dislikeBtn = slide.querySelector('.dislike');
@@ -185,7 +195,8 @@ export default async function shorts({ node, params, signal }) {
       const slide = e.target;
       const idx = Number(slide.dataset.index);
       if (e.isIntersecting) fillSlide(slide, ids[idx]);
-      if (e.isIntersecting && e.intersectionRatio >= 0.6 && idx !== active) activate(idx);
+      // Beim Wischen per Finger entscheidet endDrag(), welches Short drankommt.
+      if (e.isIntersecting && e.intersectionRatio >= 0.6 && idx !== active && !scroller.classList.contains('dragging')) activate(idx);
     }
   }, { root: scroller, threshold: [0, 0.6] });
 
@@ -197,9 +208,9 @@ export default async function shorts({ node, params, signal }) {
     return streamCache.get(id);
   };
   const SHAKA_CONFIG = {
-    streaming: { bufferingGoal: 12, rebufferingGoal: 0.4, bufferBehind: 10 },
-    manifest: { dash: { ignoreMinBufferTime: true } },
-    abr: { defaultBandwidthEstimate: 2_500_000 }
+    ...PLAYER_CONFIG,
+    streaming: { ...PLAYER_CONFIG.streaming, bufferingGoal: 12, rebufferingGoal: 0.3, bufferBehind: 10 },
+    abr: { ...PLAYER_CONFIG.abr, defaultBandwidthEstimate: 2_500_000 }
   };
 
   async function ensureShaka() {
@@ -252,42 +263,43 @@ export default async function shorts({ node, params, signal }) {
       if (token !== loadToken) return;
       await attach(id, s, token);
       if (token !== loadToken) return;
-      video.play().catch(() => {
-        // Autoplay mit Ton blockiert → stumm versuchen.
-        video.muted = true;
-        video.play().catch(() => {});
-      });
+      playNow();
       api('/api/history', { method: 'POST', body: { video: { id, title: slide._meta?.title || '', thumbnail: `https://i.ytimg.com/vi/${id}/oar2.jpg`, channel: slide._meta?.channel || null, short: true } } }).catch(() => {});
     } catch (e) {
       if (e.name !== 'AbortError') toast(e.message);
     } finally {
       if (token === loadToken) slide.classList.remove('loading');
     }
-    // Die nächsten zwei Shorts vorladen (Video + Infos), ältere Vorladungen freigeben.
-    const upcoming = [ids[idx + 1], ids[idx + 2]].filter(Boolean);
+    // Die nächsten drei Shorts vorladen (Video + Infos), ältere Vorladungen freigeben.
+    const upcoming = [ids[idx + 1], ids[idx + 2], ids[idx + 3]].filter(Boolean);
     dropPreloads(upcoming);
     upcoming.forEach(preloadShort);
-    for (const n of [idx + 1, idx + 2, idx + 3]) if (scroller.children[n]) fillSlide(scroller.children[n], ids[n]);
+    for (const n of [idx + 1, idx + 2, idx + 3, idx + 4]) if (scroller.children[n]) fillSlide(scroller.children[n], ids[n]);
     if (idx >= ids.length - 5) fetchMore().catch(() => {});
   }
 
   async function attach(id, s, token) {
-    video.removeAttribute('src');
+    // Kein removeAttribute('src') hier: Das nimmt Shaka die MediaSource weg, das nächste
+    // Short bleibt dann hängen und muss erst per Play-Taste gestartet werden.
     const p = await ensureShaka().catch(() => null);
     if (p && (s.dash || s.hls)) {
       const pre = preloads.get(id);
       preloads.delete(id);
       const manager = pre ? await pre : null;
-      if (token !== loadToken) return;
+      if (token !== loadToken) {
+        manager?.destroy?.().catch?.(() => {});
+        return;
+      }
+      const mime = s.dash ? 'application/dash+xml' : 'application/x-mpegurl';
       try {
         if (manager) await p.load(manager);
-        else await p.load(s.dash || s.hls, 0, s.dash ? 'application/dash+xml' : 'application/x-mpegurl');
+        else await p.load(s.dash || s.hls, 0, mime);
         return;
       } catch (e) {
         if (token !== loadToken) return;
         // Vorladung abgelaufen o. Ä. → normal laden.
         try {
-          await p.load(s.dash || s.hls);
+          await p.load(s.dash || s.hls, 0, mime);
           return;
         } catch {}
       }
@@ -352,7 +364,80 @@ export default async function shorts({ node, params, signal }) {
   }
 
   // ---- Steuerung ------------------------------------------------------------------
-  const scrollToIdx = (i) => scroller.children[i]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // Eigenes, schnelles Einrasten (wie in der YouTube-App) statt der trägen Browser-Animation.
+  const SNAP_MS = 200;
+  let anim = 0;
+  const topOf = (i) => (scroller.children[i]?.offsetTop ?? 0) - (scroller.children[0]?.offsetTop ?? 0);
+  const animateTo = (target, ms = SNAP_MS) => {
+    cancelAnimationFrame(anim);
+    const from = scroller.scrollTop;
+    const dist = target - from;
+    if (Math.abs(dist) < 1) {
+      scroller.classList.remove('dragging');
+      return;
+    }
+    scroller.classList.add('dragging'); // Snap aus, solange wir selbst scrollen
+    const t0 = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / ms);
+      scroller.scrollTop = from + dist * (1 - Math.pow(1 - k, 3)); // easeOutCubic
+      if (k < 1) anim = requestAnimationFrame(step);
+      else scroller.classList.remove('dragging');
+    };
+    anim = requestAnimationFrame(step);
+  };
+  const scrollToIdx = (i) => {
+    if (!scroller.children[i]) return;
+    // Nächstes Short sofort starten, nicht erst wenn es zu 60 % sichtbar ist.
+    if (i !== active) activate(i);
+    animateTo(topOf(i));
+  };
+
+  // Wischen per Finger: folgt dem Finger, beim Loslassen kurzer, schneller Sprung.
+  let drag = null;
+  scroller.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    cancelAnimationFrame(anim);
+    const y = e.touches[0].clientY;
+    drag = { idx: active, y, x: e.touches[0].clientX, top: scroller.scrollTop, moved: false, lastY: y, lastT: performance.now(), v: 0 };
+  }, { passive: true });
+  scroller.addEventListener('touchmove', (e) => {
+    if (!drag) return;
+    const y = e.touches[0].clientY;
+    const dy = y - drag.y;
+    if (!drag.moved) {
+      if (Math.abs(dy) < 8 || Math.abs(dy) < Math.abs(e.touches[0].clientX - drag.x)) return;
+      drag.moved = true;
+      scroller.classList.add('dragging');
+    }
+    e.preventDefault();
+    const now = performance.now();
+    drag.v = (y - drag.lastY) / Math.max(1, now - drag.lastT);
+    drag.lastY = y;
+    drag.lastT = now;
+    scroller.scrollTop = drag.top - dy;
+  }, { passive: false });
+  const endDrag = () => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (!d.moved) {
+      // Getippt, während die Animation lief → sauber zu Ende einrasten.
+      if (scroller.classList.contains('dragging')) animateTo(topOf(Math.max(0, active)));
+      return;
+    }
+    const dy = d.lastY - d.y;
+    const h = scroller.clientHeight || 1;
+    const base = Math.max(0, d.idx);
+    let target = base;
+    // Kurzer schneller Wisch oder mehr als ein Fünftel der Höhe → nächstes/vorheriges Short.
+    if (dy < -h * 0.2 || d.v < -0.35) target = base + 1;
+    else if (dy > h * 0.2 || d.v > 0.35) target = base - 1;
+    target = Math.max(0, Math.min(scroller.children.length - 1, target));
+    scrollToIdx(target);
+  };
+  scroller.addEventListener('touchend', endDrag);
+  scroller.addEventListener('touchcancel', endDrag);
   node.querySelector('.shorts-up').onclick = () => scrollToIdx(Math.max(0, active - 1));
   node.querySelector('.shorts-down').onclick = () => scrollToIdx(active + 1);
   const onKey = (e) => {
@@ -365,14 +450,22 @@ export default async function shorts({ node, params, signal }) {
       scrollToIdx(Math.max(0, active - 1));
     } else if (e.key === ' ') {
       e.preventDefault();
-      video.paused ? video.play().catch(() => {}) : video.pause();
+      video.paused ? playNow() : video.pause();
     } else if (e.key === 'm') {
       scroller.children[active]?.querySelector('.short-mute').click();
     }
   };
   document.addEventListener('keydown', onKey);
+  // App im Hintergrund → pausieren; beim Zurückkommen automatisch weiterspielen.
+  let pausedByHide = false;
   const onVis = () => {
-    if (document.hidden) video.pause();
+    if (document.hidden) {
+      pausedByHide = !video.paused;
+      video.pause();
+    } else if (pausedByHide) {
+      pausedByHide = false;
+      playNow();
+    }
   };
   document.addEventListener('visibilitychange', onVis);
 

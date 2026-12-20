@@ -275,6 +275,21 @@ export function rewriteM3U8(body, baseUrl) {
 
 const PASS_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag'];
 
+// YouTube drosselt große bzw. offene Range-Anfragen ("bytes=N-") stark. Nach dem Spulen
+// wartet der Player dann ewig auf Daten. Deshalb höchstens 10 MB pro Anfrage holen –
+// der Browser fordert den Rest danach von selbst an (206 mit kürzerem Content-Range).
+const MAX_CHUNK = 10 * 1024 * 1024;
+export function cappedRange(range) {
+  const m = /^bytes=(\d+)-(\d*)$/.exec(range || '');
+  if (!m) return range;
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : Infinity;
+  return `bytes=${start}-${Math.min(end, start + MAX_CHUNK - 1)}`;
+}
+
+// Antwortet YouTube so lange nicht, lieber abbrechen: Der Player versucht es sofort erneut.
+const FIRST_BYTE_TIMEOUT = 12000;
+
 // /vp?u=<googlevideo-URL> – leitet Bytes inkl. Range-Anfragen durch.
 export async function proxy(req, res, query) {
   const target = query.get('u');
@@ -283,13 +298,22 @@ export async function proxy(req, res, query) {
     return res.end('Ungültige Ziel-URL');
   }
   const ctrl = new AbortController();
-  req.on('close', () => ctrl.abort());
+  // Bricht der Player die Anfrage ab (z. B. beim Spulen), auch den Download bei YouTube stoppen.
+  res.on('close', () => {
+    if (!res.writableFinished) ctrl.abort();
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, FIRST_BYTE_TIMEOUT);
   let upstream;
   let url = target;
   try {
     // Manuelle Weiterleitungen, damit jedes Ziel geprüft wird.
     for (let i = 0; i < 5; i++) {
-      upstream = await fetch(url, { headers: upstreamHeaders(url, req.headers.range), redirect: 'manual', signal: ctrl.signal });
+      const range = new URL(url).pathname === '/videoplayback' ? cappedRange(req.headers.range) : req.headers.range;
+      upstream = await fetch(url, { headers: upstreamHeaders(url, range), redirect: 'manual', signal: ctrl.signal });
       if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.get('location')) {
         const next = new URL(upstream.headers.get('location'), url).href;
         if (!isAllowedUpstream(next)) throw new Error('Weiterleitung auf unerlaubten Host');
@@ -299,9 +323,12 @@ export async function proxy(req, res, query) {
       break;
     }
   } catch (e) {
-    if (ctrl.signal.aborted) return;
-    res.writeHead(502, { 'content-type': 'text/plain' });
-    return res.end('Upstream-Fehler: ' + e.message);
+    if (ctrl.signal.aborted && !timedOut) return;
+    if (res.headersSent || res.destroyed) return;
+    res.writeHead(timedOut ? 504 : 502, { 'content-type': 'text/plain' });
+    return res.end('Upstream-Fehler: ' + (timedOut ? 'Zeitüberschreitung' : e.message));
+  } finally {
+    clearTimeout(timer);
   }
 
   const type = upstream.headers.get('content-type') || '';
@@ -319,9 +346,13 @@ export async function proxy(req, res, query) {
   const dl = query.get('dl');
   if (dl) headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(dl)}`;
   res.writeHead(upstream.status, headers);
-  if (!upstream.body || req.method === 'HEAD') return res.end();
+  if (!upstream.body || req.method === 'HEAD') {
+    upstream.body?.cancel().catch(() => {});
+    return res.end();
+  }
   const body = Readable.fromWeb(upstream.body);
   body.on('error', () => res.destroy());
+  res.on('close', () => body.destroy());
   body.pipe(res);
 }
 
